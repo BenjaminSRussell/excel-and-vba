@@ -1,4 +1,4 @@
-Attribute VB_Name = "InitializeEnvironment"
+Attribute VB_Name = "modInitializeEnvironment"
 ' Creates the Demand, Production and Reconciliation Report sheets.
 Option Explicit
 

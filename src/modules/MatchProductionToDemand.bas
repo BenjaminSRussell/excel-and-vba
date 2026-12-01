@@ -1,4 +1,4 @@
-Attribute VB_Name = "MatchProductionToDemand"
+Attribute VB_Name = "modMatchProductionToDemand"
 ' FIFO allocation of production lots to demand rows, with a reconciliation report.
 Option Explicit
 
