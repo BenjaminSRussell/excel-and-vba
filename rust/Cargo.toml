@@ -1,0 +1,10 @@
+[package]
+name = "excel_fifo"
+version = "0.1.0"
+edition = "2021"
+description = "FIFO production-to-demand matching, ported from the excel-and-vba workbook module"
+publish = false
+
+[dependencies]
+chrono = "0.4"
+thiserror = "2"
