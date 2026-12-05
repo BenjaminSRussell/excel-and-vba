@@ -19,6 +19,23 @@ class VbaError(Exception):
     pass
 
 
+def assign(v):
+    """Range.Value = <String> on a General cell: Excel turns numeric-looking text into a number / TRUE,FALSE into a bool."""
+    if not isinstance(v, str):
+        return v
+    t = v.strip()
+    if t.lower() in ("true", "false"):
+        return t.lower() == "true"
+    if t[:1] in "0123456789+-." and t:
+        try:
+            f = float(t)
+            if f == f and abs(f) != float("inf"):
+                return f
+        except ValueError:
+            pass
+    return v
+
+
 def find_ws(wb, name):
     for ws in wb.worksheets:
         if ws.title.lower() == name.lower():
@@ -159,14 +176,14 @@ def match_production_to_demand(wb):
                 rem[d] -= f
                 prem -= f
                 lots[d] = pid if lots[d] == "" else lots[d] + ", " + pid
-                wr.cell(nxt, 1).value = wd.cell(d, 1).value
-                wr.cell(nxt, 2).value = wd.cell(d, 2).value
+                wr.cell(nxt, 1).value = assign(wd.cell(d, 1).value)
+                wr.cell(nxt, 2).value = assign(wd.cell(d, 2).value)
                 wr.cell(nxt, 3).value = f
-                wr.cell(nxt, 4).value = pid
+                wr.cell(nxt, 4).value = assign(pid)
                 wr.cell(nxt, 5).value = pq
                 nxt += 1
                 if rem[d] <= 0:
-                    wd.cell(d, 4).value = lots[d]
+                    wd.cell(d, 4).value = assign(lots[d])
                     for c in range(1, 5):
                         wd.cell(d, c).fill = GREEN
         wp.cell(p, 4).value = prem
@@ -178,7 +195,7 @@ def enqueue(wb, payload, now):
         raise VbaError("Subscript out of range")
     nr = last_row(ws, 1) + 1
     ws.cell(nr, 1).value = nr - 1
-    ws.cell(nr, 2).value = payload
+    ws.cell(nr, 2).value = assign(payload)
     ws.cell(nr, 3).value = "pending"
     ws.cell(nr, 4).value = now
 

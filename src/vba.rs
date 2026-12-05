@@ -118,3 +118,24 @@ pub fn cmp_cells(a: &Cell, b: &Cell) -> std::cmp::Ordering {
         .then(va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal))
         .then(sa.cmp(&sb))
 }
+
+/// `Range.Value = <String>` on a General-format cell: Excel parses numeric-looking text into a number
+/// (and "TRUE"/"FALSE" into a Boolean) instead of storing text. Verified against real Excel (tests/excel_com.ps1).
+/// Dates, percentages, currency and thousands separators are also coerced by Excel but are not modelled here.
+pub fn assign_str(s: &str) -> Cell {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("true") {
+        return Cell::Bool(true);
+    }
+    if t.eq_ignore_ascii_case("false") {
+        return Cell::Bool(false);
+    }
+    let numeric_start = t
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'));
+    match t.parse::<f64>() {
+        Ok(v) if numeric_start && v.is_finite() => Cell::Num(v),
+        _ => Cell::Str(s.to_string()),
+    }
+}

@@ -3,6 +3,7 @@ mod book;
 mod macros;
 mod sidecar;
 mod vba;
+mod xlsx;
 
 use anyhow::{Context, Result};
 use book::Book;
@@ -68,6 +69,18 @@ enum QueueOp {
     },
 }
 
+fn load(path: &std::path::Path, may_create: bool) -> Result<(Book, Option<PathBuf>)> {
+    if path.exists() {
+        let mut b = Book::read(path)?;
+        b.load_formulas(path)?;
+        Ok((b, Some(path.to_path_buf())))
+    } else if may_create {
+        Ok((Book::blank(), None))
+    } else {
+        anyhow::bail!("cannot open {}: file not found", path.display())
+    }
+}
+
 fn now_serial() -> f64 {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -86,18 +99,16 @@ fn main() {
 fn run() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Init { workbook, out } => {
-            let mut b = if workbook.exists() {
-                Book::read(&workbook)?
-            } else {
-                Book::default()
-            };
+            let (mut b, src) = load(&workbook, true)?;
+            let orig = b.clone();
             println!("{}", macros::initialize_environment(&mut b));
-            b.write(out.as_ref().unwrap_or(&workbook))
+            b.write_back(src.as_deref(), &orig, out.as_ref().unwrap_or(&workbook))
         }
         Cmd::Match { workbook, out } => {
-            let mut b = Book::read(&workbook)?;
+            let (mut b, src) = load(&workbook, false)?;
+            let orig = b.clone();
             println!("{}", macros::match_production_to_demand(&mut b)?);
-            b.write(out.as_ref().unwrap_or(&workbook))
+            b.write_back(src.as_deref(), &orig, out.as_ref().unwrap_or(&workbook))
         }
         Cmd::Queue { op } => match op {
             QueueOp::Enqueue {
@@ -106,20 +117,22 @@ fn run() -> Result<()> {
                 now,
                 out,
             } => {
-                let mut b = Book::read(&workbook)?;
+                let (mut b, src) = load(&workbook, false)?;
+                let orig = b.clone();
                 let serial = match now {
                     Some(s) => vba::to_date(&book::Cell::Str(s)).context("--now")?,
                     None => now_serial(),
                 };
                 macros::enqueue(&mut b, &payload, serial)?;
-                b.write(out.as_ref().unwrap_or(&workbook))
+                b.write_back(src.as_deref(), &orig, out.as_ref().unwrap_or(&workbook))
             }
             QueueOp::ProcessNext { workbook, out } => {
-                let mut b = Book::read(&workbook)?;
+                let (mut b, src) = load(&workbook, false)?;
+                let orig = b.clone();
                 if !macros::process_next(&mut b)? {
                     println!("No pending rows.");
                 }
-                b.write(out.as_ref().unwrap_or(&workbook))
+                b.write_back(src.as_deref(), &orig, out.as_ref().unwrap_or(&workbook))
             }
         },
         Cmd::Sidecar { db, enqueue, note } => {

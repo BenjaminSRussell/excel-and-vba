@@ -1,6 +1,6 @@
 # excel-and-vba (Rust: `xlvba`)
 
-The Excel/VBA tooling as a Rust workbook CLI (`calamine` reads, `rust_xlsxwriter` writes) plus the SQLite audit sidecar.
+The Excel/VBA tooling as a Rust workbook CLI (`calamine` reads values; the workbook is edited in place at the OOXML level) plus the SQLite audit sidecar.
 
 ```bash
 cargo build --release                      # target/release/xlvba
@@ -21,12 +21,20 @@ Without `-o` the workbook is rewritten in place. `queue enqueue --now "2026-01-0
 - `queue`: `Enqueue` appends `id, payload, "pending", Now`; `ProcessNext` marks the first `pending` row `done`.
 
 ## Limits (see "NOT verified" in the PR)
-Workbooks are read as values: formulas are flattened to values, and styles/charts/macros of untouched cells are not
-carried through the rewrite (`.xlsm` is not supported; use `.xlsx`). New sheets are appended at the end (VBA inserts
-before the active sheet). `Now` defaults to UTC.
+The .xlsx package is edited in place: every zip part the macros do not change (other sheets, styles, defined names,
+charts, ...) is copied byte-for-byte; touched sheets keep their formulas, styles, column widths, merges etc. (sorted rows
+move together with their formats). Limits: no `.xlsm`; a formula inside the sorted range (A2:D) is refused rather
+than rewritten; new sheets are appended at the end (VBA inserts before the active sheet); `Now` defaults to UTC;
+strings written by the macros are inline strings; no autofit. Like Excel, numeric-looking text written via
+`.Value =` becomes a number (dates/percent/currency strings are not modelled).
 
 ## Tests
 `cargo test` (unit + hand-computed cases) and `python tests/parity.py target/release/xlvba` (needs `openpyxl`): real
 `.xlsx` fixtures run through the Rust CLI and `tests/reference/vba_reference.py`, a line-by-line VBA-faithful oracle
 (VBA cannot run in CI), plus hand-computed expectations and the sidecar against the original `queue_sidecar.py`.
 `reference/vba/*.bas` are the original VBA modules, kept untouched as the specification.
+
+Round trip: `tests/parity.py` builds a richly formatted workbook (formulas, number formats, an untouched extra sheet,
+defined names) and asserts untouched zip parts are byte-identical and untouched cells keep value and style.
+Real Excel: `tests/excel_com.ps1` (Windows + Excel) runs the Excel-dependent parts of `MatchProductionToDemand`
+(Range.Sort, End(xlUp), Value coercion) through COM on the fixtures; `tests/excel_compare.py` diffs against xlvba (60/60 identical).

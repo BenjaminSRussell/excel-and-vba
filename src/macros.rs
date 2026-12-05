@@ -23,6 +23,7 @@ fn get_or_create(book: &mut Book, name: &str) -> usize {
         return i;
     }
     let i = book.add(name);
+    book.touched.insert(name.to_string());
     match name {
         "Demand" => header(&mut book.sheets[i], &["Demand ID", "Quantity", "Due Date"]),
         "Production" => header(
@@ -40,10 +41,13 @@ fn prepare_report(book: &mut Book) -> usize {
         Some(i) => {
             let name = book.sheets[i].name.clone();
             book.sheets[i] = Sheet::new(&name);
+            book.reset.insert(name);
             i
         }
         None => book.add(REPORT),
     };
+    let n = book.sheets[i].name.clone();
+    book.touched.insert(n);
     header(
         &mut book.sheets[i],
         &[
@@ -64,17 +68,19 @@ pub fn initialize_environment(book: &mut Book) -> String {
     "Environment successfully initialized. Sheets and global variables are ready.".into()
 }
 
-fn sort_block(ws: &mut Sheet, last_row: usize) {
+fn sort_block(ws: &mut Sheet, last_row: usize) -> Vec<usize> {
     // rngDemand.Sort Key1:=Columns("C"), Ascending, Header:=xlNo over A2:D<last>: rows move as units (A:D), stable
-    let mut block: Vec<Vec<Cell>> = (2..=last_row)
+    let block: Vec<Vec<Cell>> = (2..=last_row)
         .map(|r| (1..=4).map(|c| ws.get(r, c).clone()).collect())
         .collect();
-    block.sort_by(|a, b| cmp_cells(&a[2], &b[2]));
-    for (i, row) in block.into_iter().enumerate() {
-        for (c, v) in row.into_iter().enumerate() {
-            ws.set(i + 2, c + 1, v);
+    let mut idx: Vec<usize> = (0..block.len()).collect();
+    idx.sort_by(|&a, &b| cmp_cells(&block[a][2], &block[b][2])); // stable
+    for (i, &src) in idx.iter().enumerate() {
+        for (c, v) in block[src].iter().enumerate() {
+            ws.set(i + 2, c + 1, v.clone());
         }
     }
+    idx
 }
 
 /// Returns the MsgBox text on success; Err carries the message of a VBA MsgBox(vbExclamation)/runtime error.
@@ -90,8 +96,30 @@ pub fn match_production_to_demand(book: &mut Book) -> Result<String> {
     let ri = prepare_report(book);
     let mut next = 2usize;
 
-    sort_block(&mut book.sheets[di], last_d);
-    sort_block(&mut book.sheets[pi], last_p);
+    for (name, sheet, last) in [("Demand", di, last_d), ("Production", pi, last_p)] {
+        let _ = name;
+        for r in 2..=last {
+            for c in 1..=4 {
+                let key = (book.sheets[sheet].name.to_lowercase(), r, c);
+                if book.formulas.contains(&key) {
+                    bail!(
+                        "{}!{}{} contains a formula inside the sorted range A2:D{}; refusing to rewrite it",
+                        book.sheets[sheet].name,
+                        (b'A' + (c - 1) as u8) as char,
+                        r,
+                        last
+                    );
+                }
+            }
+        }
+    }
+    let (dn, pn) = (book.sheets[di].name.clone(), book.sheets[pi].name.clone());
+    let perm_d = sort_block(&mut book.sheets[di], last_d);
+    let perm_p = sort_block(&mut book.sheets[pi], last_p);
+    book.perms.insert(dn.clone(), (2, perm_d));
+    book.perms.insert(pn.clone(), (2, perm_p));
+    book.touched.insert(dn);
+    book.touched.insert(pn);
 
     let mut remaining = vec![0.0f64; last_d + 1];
     let mut lots = vec![String::new(); last_d + 1];
@@ -134,15 +162,19 @@ pub fn match_production_to_demand(book: &mut Book) -> Result<String> {
                     book.sheets[di].get(d, 2).clone(),
                 );
                 let rep = &mut book.sheets[ri];
-                rep.set(next, 1, a);
-                rep.set(next, 2, b);
+                let coerce = |c: Cell| match c {
+                    Cell::Str(s) => crate::vba::assign_str(&s),
+                    o => o,
+                };
+                rep.set(next, 1, coerce(a));
+                rep.set(next, 2, coerce(b));
                 rep.set(next, 3, Cell::Num(fulfil));
-                rep.set(next, 4, Cell::Str(prod_id.clone()));
+                rep.set(next, 4, crate::vba::assign_str(&prod_id));
                 rep.set(next, 5, Cell::Num(prod_qty));
                 next += 1;
                 if remaining[d] <= 0.0 {
                     let ws = &mut book.sheets[di];
-                    ws.set(d, 4, Cell::Str(lots[d].clone()));
+                    ws.set(d, 4, crate::vba::assign_str(&lots[d]));
                     for c in 1..=4 {
                         ws.style_mut(d, c).fill = Some(GREEN);
                     }
@@ -159,10 +191,12 @@ pub fn enqueue(book: &mut Book, payload: &str, now: f64) -> Result<()> {
     let Some(i) = book.find("Queue") else {
         bail!("Subscript out of range: worksheet \"Queue\" does not exist");
     };
+    let qn = book.sheets[i].name.clone();
+    book.touched.insert(qn);
     let ws = &mut book.sheets[i];
     let next = ws.last_row(1) + 1;
     ws.set(next, 1, Cell::Num((next - 1) as f64));
-    ws.set(next, 2, Cell::Str(payload.into()));
+    ws.set(next, 2, crate::vba::assign_str(payload));
     ws.set(next, 3, Cell::Str("pending".into()));
     ws.set(next, 4, Cell::Date(now));
     Ok(())
@@ -173,6 +207,8 @@ pub fn process_next(book: &mut Book) -> Result<bool> {
     let Some(i) = book.find("Queue") else {
         bail!("Subscript out of range: worksheet \"Queue\" does not exist");
     };
+    let qn = book.sheets[i].name.clone();
+    book.touched.insert(qn);
     let ws = &mut book.sheets[i];
     for r in 2..=ws.last_row(1) {
         if matches!(ws.get(r, 3), Cell::Str(s) if s == "pending") {

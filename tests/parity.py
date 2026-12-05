@@ -121,7 +121,7 @@ hand("C", [["Late", 4, day(20)], ["Early", 4, day(10)]], [["P", 6, day(1)]],
 # D: already-matched demand (column D filled) is skipped
 hand("D", [["Old", 5, day(10), "X"], ["New", 5, day(11)]], [["P", 5, day(1)]], [["New", 5, 5, "P", 5]], ["X", "P"], [0])
 # E: numeric ids become text in the report/matched columns; zero-quantity demand never matches
-hand("E", [[101, 3, day(10)], ["Z", 0, day(10)]], [[7, 3, day(1)]], [[101, 3, 3, "7", 3]], ["7", None], [0])
+hand("E", [[101, 3, day(10)], ["Z", 0, day(10)]], [[7, 3, day(1)]], [[101, 3, 3, 7, 3]], [7, None], [0])
 
 # ---------- random differential cases ----------
 rnd = random.Random(20261204)
@@ -162,7 +162,8 @@ for case, build in (("init_new", None), ("init_existing", lambda p: make(p, [["D
                     ("init_partial", lambda p: make(p, [], [], extra={"Demand": [["mine", 1]]}, sheets=False))):
     src, a, b = TMP / f"{case}.xlsx", TMP / f"{case}.ref.xlsx", TMP / f"{case}.rs.xlsx"
     if build: build(src); wb = load_workbook(src)
-    else: wb = Workbook(); wb.remove(wb.active)
+    else:
+        wb = Workbook(); wb.active.title = "Sheet1"  # Excel's Workbooks.Add starts with Sheet1
     ref.initialize_environment(wb); wb.save(a)
     p = rust("init", src, "-o", b)
     check(f"{case}: runs", p.returncode == 0, p.stderr)
@@ -208,6 +209,88 @@ check("sidecar: same schema", dbs["py"][0] == dbs["rs"][0])
 check("sidecar: same queue_items rows", dbs["py"][1] == dbs["rs"][1], str(dbs))
 check("sidecar: same runs notes/ids", dbs["py"][2] == dbs["rs"][2])
 check("sidecar: same stdout shape", dbs["py"][3] == dbs["rs"][3], dbs["py"][3] + dbs["rs"][3])
+
+# ---------- round trip: nothing the macros don't touch may change ----------
+import zipfile
+from openpyxl.styles import Font, PatternFill, Border, Side, Alignment
+from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.formatting.rule import CellIsRule
+from openpyxl.worksheet.datavalidation import DataValidation
+
+rt = TMP / "rich.xlsx"
+wb = Workbook(); wb.remove(wb.active)
+sm = wb.create_sheet("Summary"); wd = wb.create_sheet("Demand"); wp = wb.create_sheet("Production"); nt = wb.create_sheet("Notes")
+sm["A1"] = "Totals"; sm.merge_cells("A1:C1"); sm["A1"].font = Font(bold=True, size=14, color="FF0000"); sm["A1"].fill = PatternFill("solid", fgColor="FFFF00")
+sm["A2"] = "=SUM(Demand!B2:B4)"; sm["A2"].number_format = '#,##0.00 "units"'; sm["B2"] = "007"; sm["B3"] = "1E3"; sm["C2"] = True
+sm.column_dimensions["A"].width = 33; sm.row_dimensions[2].height = 31
+sm.border = None; sm["A3"].border = Border(left=Side(style="thick"), bottom=Side(style="dashed")); sm["A3"].alignment = Alignment(wrap_text=True, horizontal="center")
+sm.conditional_formatting.add("A2:A9", CellIsRule(operator="greaterThan", formula=["5"], fill=PatternFill("solid", bgColor="FFC7CE")))
+dv = DataValidation(type="list", formula1='"x,y,z"'); sm.add_data_validation(dv); dv.add("D1")
+wb.defined_names["TotalDemand"] = DefinedName("TotalDemand", attr_text="Summary!$A$2")
+wd.append(["Demand ID", "Quantity", "Due Date", "Matched", "Note", "Double"])
+for i, (id_, q, d_) in enumerate([("D3", 4, day(30)), ("D1", 10, day(9)), ("D2", 5, day(19))], start=2):
+    wd.append([id_, q, d_, None, "007" if i == 2 else f"note {i}", f"=B{i}*2"])
+    wd.cell(i, 1).font = Font(italic=(id_ == "D1"), bold=(id_ == "D2"))
+    wd.cell(i, 3).number_format = "dd-mmm-yy"; wd.cell(i, 5).font = Font(color="00AA00")
+wd.column_dimensions["E"].width = 22; wd.freeze_panes = "A2"
+wp.append(["Production ID", "Quantity", "Completion Date"]); wp.append(["P1", 8, day(4)]); wp.append(["P2", 10, day(5)])
+nt["A1"] = "free text 12"; nt["A2"] = "42"; nt["A3"] = "=1+1"; nt.sheet_properties.tabColor = "FF00FF"
+wb.save(rt)
+zin = zipfile.ZipFile(rt)
+srcparts = {n: zin.read(n) for n in zin.namelist()}
+
+def parts_of(path):
+    z = zipfile.ZipFile(path); return {n: z.read(n) for n in z.namelist()}
+
+def sheet_part(parts, title):
+    import re
+    wbx = parts["xl/workbook.xml"].decode(); rels = parts["xl/_rels/workbook.xml.rels"].decode()
+    rid = re.search(r'<sheet [^>]*name="%s"[^>]*r:id="(rId\d+)"' % re.escape(title), wbx).group(1)
+    tgt = re.search(r'<Relationship [^>]*Id="%s"[^>]*Target="([^"]+)"' % rid, rels) or re.search(r'<Relationship [^>]*Target="([^"]+)"[^>]*Id="%s"' % rid, rels)
+    return "xl/" + tgt.group(1).lstrip("/").replace("xl/", "")
+
+for cmd in ("match", "init"):
+    out = TMP / f"rich.{cmd}.xlsx"
+    p = rust(cmd, rt, "-o", out); check(f"roundtrip {cmd}: runs", p.returncode == 0, p.stderr)
+    parts = parts_of(out)
+    touched = {"xl/styles.xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "[Content_Types].xml"} | {sheet_part(srcparts, t) for t in ("Demand", "Production")}
+    same = [n for n in srcparts if n not in touched]
+    check(f"roundtrip {cmd}: untouched parts byte-identical ({len(same)} parts)", all(parts.get(n) == srcparts[n] for n in same),
+          str([n for n in same if parts.get(n) != srcparts[n]]))
+    a, b = load_workbook(rt), load_workbook(out)
+    # untouched sheets: every cell value (formulas included) and style identical
+    for t in ("Summary", "Notes"):
+        for row in a[t].iter_rows():
+            for c in row:
+                d = b[t][c.coordinate]
+                check(f"roundtrip {cmd}: {t}!{c.coordinate} preserved", (c.value, c.number_format, repr(c.font), repr(c.fill), repr(c.border), repr(c.alignment), c.data_type) == (d.value, d.number_format, repr(d.font), repr(d.fill), repr(d.border), repr(d.alignment), d.data_type))
+        check(f"roundtrip {cmd}: {t} merged/widths/cf/dv", (a[t].merged_cells.ranges == b[t].merged_cells.ranges) and
+              {k: v.width for k, v in a[t].column_dimensions.items()} == {k: v.width for k, v in b[t].column_dimensions.items()} and
+              len(a[t].conditional_formatting) == len(b[t].conditional_formatting) and len(a[t].data_validations.dataValidation) == len(b[t].data_validations.dataValidation))
+    check(f"roundtrip {cmd}: defined names", {k: v.attr_text for k, v in a.defined_names.items()} == {k: v.attr_text for k, v in b.defined_names.items()})
+    # untouched cells of touched sheets (outside A:D): formulas, text-numbers, styles, widths, freeze panes
+    for r in range(1, 5):
+        for col in "EF":
+            c, d = a["Demand"][f"{col}{r}"], b["Demand"][f"{col}{r}"]
+            if cmd == "init":
+                check(f"roundtrip init: Demand!{col}{r}", (c.value, c.font.color.rgb if c.font.color else None) == (d.value, d.font.color.rgb if d.font.color else None))
+    check(f"roundtrip {cmd}: Demand widths/freeze", a["Demand"].column_dimensions["E"].width == b["Demand"].column_dimensions["E"].width and a["Demand"].freeze_panes == b["Demand"].freeze_panes)
+    if cmd == "match":
+        d = b["Demand"]
+        rows = {d.cell(r, 1).value: r for r in range(2, 5)}
+        check("roundtrip match: sorted by due date", [d.cell(r, 1).value for r in range(2, 5)] == ["D1", "D2", "D3"])
+        # formats travel with their row: D1 italic, D2 bold, date format kept; col E/F untouched stay in place
+        check("roundtrip match: row formats moved with rows", d.cell(rows["D1"], 1).font.i and d.cell(rows["D2"], 1).font.b and all(d.cell(r, 3).number_format.startswith("dd-mmm") for r in range(2, 5)))
+        check("roundtrip match: cols E/F did not move", [d.cell(r, 6).value for r in range(2, 5)] == ["=B2*2", "=B3*2", "=B4*2"] and d["E2"].value == "007")
+        check("roundtrip match: green fill only on matched rows", [d.cell(r, 1).fill.fgColor.rgb[-6:] if d.cell(r, 1).fill.fill_type else None for r in range(2, 5)] == ["90EE90", "90EE90", None])
+        check("roundtrip match: Summary formula still points at Demand", b["Summary"]["A2"].value == "=SUM(Demand!B2:B4)")
+
+# formulas inside the sorted range: refuse instead of corrupting
+fr = TMP / "formula_in_range.xlsx"
+wb = Workbook(); wb.remove(wb.active); wd = wb.create_sheet("Demand"); wp = wb.create_sheet("Production")
+wd.append(["id", "q", "d"]); wd.append(["D1", "=1+2", day(3)]); wp.append(["id", "q", "d"]); wp.append(["P1", 3, day(1)]); wb.save(fr)
+p = rust("match", fr, "-o", TMP / "formula_out.xlsx")
+check("formula inside sorted range: refused, nothing written", p.returncode != 0 and "formula" in p.stderr and not (TMP / "formula_out.xlsx").exists(), p.stderr)
 
 print(f"\nparity: {passed} passed, {len(fails)} failed")
 sys.exit(1 if fails else 0)
