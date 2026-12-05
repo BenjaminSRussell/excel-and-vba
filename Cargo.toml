@@ -1,0 +1,14 @@
+[package]
+name = "xlvba"
+version = "0.2.0"
+edition = "2024"
+description = "Rust port of the excel-and-vba macros (InitializeEnvironment, MatchProductionToDemand, QueueModule) as a workbook CLI"
+license = "MIT"
+publish = false
+
+[dependencies]
+calamine = "0.39"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
