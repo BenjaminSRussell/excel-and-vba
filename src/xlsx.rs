@@ -473,7 +473,7 @@ impl Package {
             }
             let mut b = vec![];
             e.read_to_end(&mut b)?;
-            parts.push((e.name().to_string(), b));
+            parts.push((e.name().map(|n| n.to_string())?, b));
         }
         Ok(Package { parts })
     }
