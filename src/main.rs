@@ -97,7 +97,11 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    match Cli::parse().cmd {
+    run_with(Cli::parse())
+}
+
+fn run_with(cli: Cli) -> Result<()> {
+    match cli.cmd {
         Cmd::Init { workbook, out } => {
             let (mut b, src) = load(&workbook, true)?;
             let orig = b.clone();
@@ -172,4 +176,45 @@ fn sidecar_now() -> String {
         rem % 60,
         d.subsec_micros()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use book::Cell;
+
+    /// Review M1: a non-finite quantity must fail like VBA and leave the workbook byte-for-byte untouched.
+    #[test]
+    fn nonfinite_quantity_errors_and_leaves_workbook_untouched() {
+        let dir = std::env::temp_dir().join(format!("xlvba-nonfinite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for bad in ["inf", "NaN", "1e400", "-Infinity"] {
+            let wb = dir.join(format!("wb-{}.xlsx", bad.replace('-', "m")));
+            let mut b = Book::blank();
+            let orig = b.clone();
+            macros::initialize_environment(&mut b);
+            let (d, p) = (b.find("Demand").unwrap(), b.find("Production").unwrap());
+            b.sheets[d].set(2, 1, Cell::Str("D1".into()));
+            b.sheets[d].set(2, 2, Cell::Num(5.0));
+            b.sheets[d].set(2, 3, Cell::Date(45000.0));
+            b.sheets[p].set(2, 1, Cell::Str("P1".into()));
+            b.sheets[p].set(2, 2, Cell::Str(bad.into()));
+            b.sheets[p].set(2, 3, Cell::Date(44990.0));
+            b.write_back(None, &orig, &wb).unwrap();
+            let before = std::fs::read(&wb).unwrap();
+            let cli = Cli::parse_from(["xlvba", "match", wb.to_str().unwrap()]);
+            let err = run_with(cli).expect_err(bad).to_string();
+            assert!(
+                err.contains("Type mismatch") || err.contains("Overflow"),
+                "{bad}: {err}"
+            );
+            assert_eq!(
+                std::fs::read(&wb).unwrap(),
+                before,
+                "{bad}: workbook changed"
+            );
+            assert!(!wb.with_extension("xlsx.tmp").exists());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
