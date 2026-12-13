@@ -20,9 +20,20 @@ pub fn to_double(c: &Cell) -> Result<f64> {
             }
         }
         Cell::Str(s) => match s.trim().parse::<f64>() {
-            Ok(v) => v,
-            Err(_) => bail!("Type mismatch (cannot convert \"{s}\" to a number)"),
+            // CDbl: "1e400" overflows; "inf"/"NaN"/"Infinity" are not numbers to VBA.
+            Ok(v) if v.is_infinite() && !s.to_ascii_lowercase().contains("inf") => {
+                bail!("Overflow (cannot convert \"{s}\" to a number)")
+            }
+            Ok(v) if v.is_finite() => v,
+            _ => bail!("Type mismatch (cannot convert \"{s}\" to a number)"),
         },
+    })
+    .and_then(|v: f64| {
+        if v.is_finite() {
+            Ok(v)
+        } else {
+            bail!("Type mismatch (non-finite number {v})")
+        }
     })
 }
 

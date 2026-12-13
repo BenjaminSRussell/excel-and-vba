@@ -248,8 +248,14 @@ impl SheetXml {
     }
 
     /// Replace the value of a cell, keeping its style (VBA `.Value =` keeps formatting).
-    pub fn set_value(&mut self, r: u32, c: u32, v: &crate::book::Cell) {
+    pub fn set_value(&mut self, r: u32, c: u32, v: &crate::book::Cell) -> Result<()> {
         use crate::book::Cell;
+        if let Cell::Num(n) | Cell::Date(n) = v
+            && !n.is_finite()
+        {
+            // <v>inf</v> / <v>NaN</v> is not a valid xsd:double; Excel would "repair" the file.
+            anyhow::bail!("refusing to write non-finite number {n} to row {r}, column {c}");
+        }
         let cell = self.cell_mut(r, c);
         cell.attrs.retain(|(k, _)| k == "s");
         cell.inner = match v {
@@ -264,6 +270,7 @@ impl SheetXml {
                 format!("<is><t xml:space=\"preserve\">{}</t></is>", esc(s))
             }
         };
+        Ok(())
     }
 
     /// Move the A..D cells of rows first..first+perm.len(): new row first+i takes old row first+perm[i] (incl. formats).
@@ -505,9 +512,12 @@ impl Package {
             z.finish()?;
         }
         let tmp = path.with_extension("xlsx.tmp");
-        std::fs::write(&tmp, buf.into_inner())?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        // Write a sibling temp file and rename only on success, so the workbook is never half-written.
+        let res = std::fs::write(&tmp, buf.into_inner()).and_then(|()| std::fs::rename(&tmp, path));
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res.with_context(|| format!("cannot write {}", path.display()))
     }
 
     /// sheet name -> part path, in workbook order

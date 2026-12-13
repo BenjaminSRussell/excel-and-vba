@@ -306,5 +306,9 @@ mod tests {
         assert!(crate::vba::to_date(&s("nope")).is_err());
         assert_eq!(crate::vba::to_string(&Cell::Num(101.0)), "101");
         assert_eq!(crate::vba::to_double(&s(" 5 ")).unwrap(), 5.0);
+        // review M1: CDbl raises Type mismatch / Overflow; never a non-finite Double
+        for bad in ["inf", "NaN", "nan", "Infinity", "-inf", "1e400"] {
+            assert!(crate::vba::to_double(&s(bad)).is_err(), "{bad}");
+        }
     }
 }
