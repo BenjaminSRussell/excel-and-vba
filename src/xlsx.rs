@@ -23,7 +23,7 @@ pub fn unesc(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn parse_attrs(tag: &str) -> Attrs {
+fn parse_attrs(tag: &str) -> Result<Attrs> {
     // tag: text between '<name' and '>' (may end with '/')
     let mut out = vec![];
     let b = tag.as_bytes();
@@ -42,16 +42,22 @@ fn parse_attrs(tag: &str) -> Attrs {
         }
         let key = tag[s..i].to_string();
         i += 1;
-        let q = b[i];
+        let q = match b.get(i) {
+            Some(&q @ (b'"' | b'\'')) => q,
+            _ => bail!("malformed XML attribute {key:?}: value is not quoted"),
+        };
         i += 1;
         let vs = i;
         while i < b.len() && b[i] != q {
             i += 1;
         }
+        if i >= b.len() {
+            bail!("malformed XML attribute {key:?}: unterminated value");
+        }
         out.push((key, tag[vs..i].to_string()));
         i += 1;
     }
-    out
+    Ok(out)
 }
 
 pub fn get<'a>(a: &'a Attrs, k: &str) -> Option<&'a str> {
@@ -69,8 +75,16 @@ fn attrs_to_string(a: &Attrs) -> String {
     a.iter().map(|(k, v)| format!(" {k}=\"{v}\"")).collect()
 }
 
-/// Top-level children named `name` inside `s`: (attrs, inner (None if self-closing), start, end)
-fn children(s: &str, name: &str) -> Vec<(Attrs, Option<String>, usize, usize)> {
+/// Child element type: (attrs, inner (None if self-closing), start, end)
+type Child = (Attrs, Option<String>, usize, usize);
+
+/// True if the byte after `<name` ends the element name (XML allows any whitespace before the attributes).
+fn ends_name(b: Option<&u8>) -> bool {
+    matches!(b, Some(c) if c.is_ascii_whitespace() || *c == b'>' || *c == b'/')
+}
+
+/// Top-level children named `name` inside `s`. Malformed XML is an error, never a panic.
+fn children(s: &str, name: &str) -> Result<Vec<Child>> {
     let open = format!("<{name}");
     let close = format!("</{name}>");
     let mut out = vec![];
@@ -78,21 +92,25 @@ fn children(s: &str, name: &str) -> Vec<(Attrs, Option<String>, usize, usize)> {
     while let Some(rel) = s[pos..].find(&open) {
         let start = pos + rel;
         let after = start + open.len();
-        match s.as_bytes().get(after) {
-            Some(b' ' | b'>' | b'/') => {}
-            _ => {
-                pos = after;
-                continue;
-            }
+        if !ends_name(s.as_bytes().get(after)) {
+            pos = after;
+            continue;
         }
-        let gt = after + s[after..].find('>').expect("unterminated tag");
+        let gt = after
+            + s[after..]
+                .find('>')
+                .with_context(|| format!("malformed XML: unterminated <{name}> tag"))?;
         let selfclose = s.as_bytes()[gt - 1] == b'/';
-        let attrs = parse_attrs(&s[after..if selfclose { gt - 1 } else { gt }]);
+        let attrs = parse_attrs(&s[after..if selfclose { gt - 1 } else { gt }])?;
         if selfclose {
             out.push((attrs, None, start, gt + 1));
             pos = gt + 1;
         } else {
-            let ce = gt + 1 + s[gt + 1..].find(&close).expect("missing close tag");
+            let ce = gt
+                + 1
+                + s[gt + 1..]
+                    .find(&close)
+                    .with_context(|| format!("malformed XML: missing {close}"))?;
             out.push((
                 attrs,
                 Some(s[gt + 1..ce].to_string()),
@@ -102,7 +120,7 @@ fn children(s: &str, name: &str) -> Vec<(Attrs, Option<String>, usize, usize)> {
             pos = ce + close.len();
         }
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -133,9 +151,13 @@ pub fn num_to_col(mut n: u32) -> String {
     String::from_utf8(s).unwrap()
 }
 
-fn split_ref(r: &str) -> (u32, u32) {
+fn split_ref(r: &str) -> Result<(u32, u32)> {
     let i = r.find(|c: char| c.is_ascii_digit()).unwrap_or(r.len());
-    (r[i..].parse().unwrap_or(0), col_to_num(&r[..i]))
+    let letters = &r[..i];
+    if letters.is_empty() || letters.len() > 3 || !letters.bytes().all(|b| b.is_ascii_uppercase()) {
+        bail!("malformed cell reference {r:?}");
+    }
+    Ok((r[i..].parse().unwrap_or(0), col_to_num(letters)))
 }
 
 #[derive(Debug)]
@@ -150,7 +172,7 @@ impl SheetXml {
         let (head, data, tail) = match xml.find("<sheetData") {
             None => bail!("unsupported sheet XML (no <sheetData>)"),
             Some(s) => {
-                let gt = s + xml[s..].find('>').unwrap();
+                let gt = s + xml[s..].find('>').context("unterminated <sheetData> tag")?;
                 if xml.as_bytes()[gt - 1] == b'/' {
                     (
                         xml[..s].to_string(),
@@ -170,7 +192,7 @@ impl SheetXml {
             }
         };
         let mut rows = BTreeMap::new();
-        for (mut ra, inner, _, _) in children(&data, "row") {
+        for (mut ra, inner, _, _) in children(&data, "row")? {
             let rn: u32 = get(&ra, "r")
                 .and_then(|v| v.parse().ok())
                 .context("row without r")?;
@@ -180,11 +202,11 @@ impl SheetXml {
                 cells: BTreeMap::new(),
             };
             if let Some(inner) = inner {
-                for (mut ca, cinner, _, _) in children(&inner, "c") {
+                for (mut ca, cinner, _, _) in children(&inner, "c")? {
                     let r = get(&ca, "r").context("cell without r")?.to_string();
                     ca.retain(|(k, _)| k != "r");
                     row.cells.insert(
-                        split_ref(&r).1,
+                        split_ref(&r)?.1,
                         RawCell {
                             attrs: ca,
                             inner: cinner.unwrap_or_default(),
@@ -327,7 +349,7 @@ impl Styles {
         while let Some(rel) = self.xml[pos..].find(&open) {
             let s = pos + rel;
             let a = s + open.len();
-            if matches!(self.xml.as_bytes().get(a), Some(b' ' | b'>')) {
+            if ends_name(self.xml.as_bytes().get(a)) && self.xml.as_bytes().get(a) != Some(&b'/') {
                 let gt = a + self.xml[a..].find('>')?;
                 if self.xml.as_bytes()[gt - 1] == b'/' {
                     return Some((s, gt + 1, gt + 1, gt + 1));
@@ -341,19 +363,20 @@ impl Styles {
         None
     }
 
-    fn items(&self, name: &str, child: &str) -> Vec<String> {
-        match self.section(name) {
+    fn items(&self, name: &str, child: &str) -> Result<Vec<String>> {
+        Ok(match self.section(name) {
             Some((_, i0, i1, _)) => children(&self.xml[i0..i1], child)
+                .with_context(|| format!("styles.xml <{name}>"))?
                 .into_iter()
                 .map(|(_, _, s, e)| self.xml[i0..i1][s..e].to_string())
                 .collect(),
             None => vec![],
-        }
+        })
     }
 
     /// append one child element to section `name`, updating its count; returns the new index
     fn append(&mut self, name: &str, child_xml: &str, child: &str) -> Result<u32> {
-        let idx = self.items(name, child).len() as u32;
+        let idx = self.items(name, child)?.len() as u32;
         let (s, i0, i1, ce) = match self.section(name) {
             Some(x) => x,
             None => bail!("styles.xml has no <{name}>"),
@@ -401,13 +424,13 @@ impl Styles {
         if let Some(&v) = self.cache.get(&key) {
             return Ok(v);
         }
-        let xfs = self.items("cellXfs", "xf");
+        let xfs = self.items("cellXfs", "xf")?;
         let base_xf = base
             .and_then(|b| xfs.get(b as usize).cloned())
             .unwrap_or_else(|| {
                 "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>".into()
             });
-        let ch = children(&base_xf, "xf")
+        let ch = children(&base_xf, "xf")?
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("bad xf"))?;
@@ -417,7 +440,7 @@ impl Styles {
             let fid: usize = get(&attrs, "fontId")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
-            let fonts = self.items("fonts", "font");
+            let fonts = self.items("fonts", "font")?;
             let font = fonts
                 .get(fid)
                 .cloned()
@@ -454,12 +477,14 @@ impl Styles {
         Ok(idx)
     }
 
-    pub fn numfmt_of(&self, s: u32) -> u32 {
-        self.items("cellXfs", "xf")
-            .get(s as usize)
-            .and_then(|x| children(x, "xf").into_iter().next())
+    pub fn numfmt_of(&self, s: u32) -> Result<u32> {
+        let xf = match self.items("cellXfs", "xf")?.get(s as usize) {
+            Some(x) => children(x, "xf")?.into_iter().next(),
+            None => None,
+        };
+        Ok(xf
             .and_then(|c| get(&c.0, "numFmtId").and_then(|v| v.parse().ok()))
-            .unwrap_or(0)
+            .unwrap_or(0))
     }
 }
 
@@ -526,19 +551,19 @@ impl Package {
         let rels = self
             .text("xl/_rels/workbook.xml.rels")
             .context("no workbook rels")?;
-        let rel: Vec<(String, String)> = children(&rels, "Relationship")
+        let rel: Vec<(String, String)> = children(&rels, "Relationship")?
             .into_iter()
             .filter_map(|(a, ..)| {
                 Some((get(&a, "Id")?.to_string(), get(&a, "Target")?.to_string()))
             })
             .collect();
-        let sheets = children(&wb, "sheets")
+        let sheets = children(&wb, "sheets")?
             .into_iter()
             .next()
             .and_then(|x| x.1)
             .unwrap_or_default();
         let mut out = vec![];
-        for (a, ..) in children(&sheets, "sheet") {
+        for (a, ..) in children(&sheets, "sheet")? {
             let name = unesc(get(&a, "name").context("sheet name")?);
             let rid = a
                 .iter()
@@ -574,17 +599,17 @@ impl Package {
         self.put(&path, br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#.to_vec());
         let mut wb = self.text("xl/workbook.xml").context("workbook.xml")?;
         let mut rels = self.text("xl/_rels/workbook.xml.rels").context("rels")?;
-        let ids: Vec<u32> = children(&rels, "Relationship")
+        let ids: Vec<u32> = children(&rels, "Relationship")?
             .iter()
             .filter_map(|(a, ..)| get(a, "Id")?.strip_prefix("rId")?.parse().ok())
             .collect();
         let rid = format!("rId{}", ids.iter().max().unwrap_or(&0) + 1);
-        let sheets = children(&wb, "sheets")
+        let sheets = children(&wb, "sheets")?
             .into_iter()
             .next()
             .and_then(|x| x.1)
             .unwrap_or_default();
-        let sid = children(&sheets, "sheet")
+        let sid = children(&sheets, "sheet")?
             .iter()
             .filter_map(|(a, ..)| get(a, "sheetId")?.parse::<u32>().ok())
             .max()
@@ -653,5 +678,48 @@ impl Package {
                 .map(|(n, s)| (n.to_string(), s.into_bytes()))
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod review_low_tests {
+    use super::*;
+
+    /// Review L1: any XML whitespace after the tag name is valid; such rows/cells must survive a rewrite.
+    #[test]
+    fn whitespace_after_tag_name_keeps_rows_and_cells() {
+        let xml = "<worksheet><sheetData><row\n r=\"1\"><c\tr=\"A1\" t=\"n\"><v>1</v></c><c\r\nr=\"B1\"><f>A1+1</f></c></row><row\tr=\"2\"/></sheetData></worksheet>";
+        let sx = SheetXml::parse(xml).unwrap();
+        assert_eq!(sx.rows.keys().copied().collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(sx.rows[&1].cells.len(), 2);
+        let out = sx.render();
+        assert!(out.contains("<c r=\"A1\" t=\"n\"><v>1</v></c>"), "{out}");
+        assert!(out.contains("<c r=\"B1\"><f>A1+1</f></c>"), "{out}");
+        let mut st = Styles::new(
+            "<styleSheet><cellXfs\ncount=\"1\"><xf numFmtId=\"14\"/></cellXfs></styleSheet>".into(),
+        );
+        assert_eq!(st.numfmt_of(0).unwrap(), 14);
+        assert_eq!(st.derive(Some(0), false, None, Some(22)).unwrap(), 1);
+    }
+
+    /// Review L2: malformed-but-parseable XML must be an error, not a panic.
+    #[test]
+    fn malformed_xml_errors_instead_of_panicking() {
+        for xml in [
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"</row></sheetData></worksheet>",
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></row></sheetData></worksheet>",
+            "<worksheet><sheetData><row r=\"1\"><c r=/></row></sheetData></worksheet>",
+            "<worksheet><sheetData><row r=\"1\"><c r=\"@1\"/></row></sheetData></worksheet>",
+            "<worksheet><sheetData><row r=\"1\"><c r=\"a1\"/></row></sheetData></worksheet>",
+            "<worksheet><sheetData",
+        ] {
+            let r = std::panic::catch_unwind(|| SheetXml::parse(xml).is_err());
+            assert!(matches!(r, Ok(true)), "{xml:?} -> {r:?}");
+        }
+        let st = Styles::new(
+            "<styleSheet><cellXfs count=\"1\"><xf numFmtId=\"14\"</cellXfs></styleSheet>".into(),
+        );
+        let r = std::panic::catch_unwind(|| st.numfmt_of(0).is_err());
+        assert!(matches!(r, Ok(true)), "{r:?}");
     }
 }

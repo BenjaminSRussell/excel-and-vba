@@ -226,7 +226,7 @@ impl Book {
                     sx.set_value(r as u32, c as u32, nv)?;
                     if let Cell::Date(v) = nv {
                         let cur = sx.style_of(r as u32, c as u32);
-                        let nf = styles.numfmt_of(cur.unwrap_or(0));
+                        let nf = styles.numfmt_of(cur.unwrap_or(0))?;
                         if !(14..=22).contains(&nf) && !(45..=47).contains(&nf) {
                             let id = styles.derive(
                                 cur,
